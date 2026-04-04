@@ -69,6 +69,7 @@ app.get('/api/cases', async (req, res) => {
         c.client_id      AS "clientId",
         cl.client_name   AS "clientName",
         c.status         AS "status",
+        c.priority       AS "priority",
         TO_CHAR(c.start_date, 'YYYY-MM-DD') AS "date",
         c.amount         AS "amount",
         STRING_AGG(DISTINCT l.lawyer_name, ', ')  AS "lawyerName",
@@ -79,8 +80,8 @@ app.get('/api/cases', async (req, res) => {
       LEFT JOIN "Case Assignment" ca ON c.case_id = ca.case_id
       LEFT JOIN "Lawyer" l ON ca.lawyer_id = l.lawyer_id
       LEFT JOIN "Office" o ON l.office_id = o.office_id
-      GROUP BY c.case_id, cl.client_name, c.case_name, c.client_id, c.status, c.start_date, c.amount
-      ORDER BY c.case_id
+      GROUP BY c.case_id, cl.client_name, c.case_name, c.client_id, c.status, c.priority, c.start_date, c.amount
+      ORDER BY CASE c.priority WHEN 'High' THEN 0 WHEN 'Medium' THEN 1 WHEN 'Low' THEN 2 ELSE 1 END, c.case_id
     `);
     res.json(result.rows);
   } catch (err) {
@@ -91,7 +92,7 @@ app.get('/api/cases', async (req, res) => {
 
 // ---------- CREATE: Add a New Case ----------
 app.post('/api/cases', async (req, res) => {
-  const { caseName, clientId, lawyerIds, date, amount, status } = req.body;
+  const { caseName, clientId, lawyerIds, date, amount, status, priority } = req.body;
 
   if (!caseName || !clientId || !status || amount == null) {
     return res.status(400).json({ error: 'Missing required fields' });
@@ -101,10 +102,18 @@ app.post('/api/cases', async (req, res) => {
   try {
     await client.query('BEGIN');
 
+    // Auto-generate case number: #YYYY-NNN (per year, starting from 001)
+    const year = new Date().getFullYear();
+    const maxResult = await client.query(
+      `SELECT MAX(SUBSTRING(case_name FROM '#${year}-(\\d+)$')::INT) AS max_seq FROM "Case" WHERE case_name LIKE '%#${year}-%'`
+    );
+    const seq = String((maxResult.rows[0].max_seq || 0) + 1).padStart(3, '0');
+    const fullCaseName = `${caseName} #${year}-${seq}`;
+
     const caseResult = await client.query(
-      `INSERT INTO "Case" (case_name, client_id, status, start_date, amount)
-       VALUES ($1, $2, $3, $4, $5) RETURNING case_id`,
-      [caseName, clientId, status, date || null, amount]
+      `INSERT INTO "Case" (case_name, client_id, status, priority, start_date, amount)
+       VALUES ($1, $2, $3, $4, $5, $6) RETURNING case_id`,
+      [fullCaseName, clientId, status, priority || 'Medium', date || null, amount]
     );
     const caseId = caseResult.rows[0].case_id;
 
@@ -131,8 +140,9 @@ app.post('/api/cases', async (req, res) => {
 // ---------- UPDATE: Edit an Existing Case ----------
 app.put('/api/cases/:id', async (req, res) => {
   const { id } = req.params;
-  const { caseName, clientId, lawyerIds, date, amount, status } = req.body;
+  const { caseName, clientId, lawyerIds, date, amount, status, priority } = req.body;
 
+  // Validate required fields
   if (!caseName || !clientId || !status || amount == null) {
     return res.status(400).json({ error: 'Missing required fields' });
   }
@@ -141,18 +151,38 @@ app.put('/api/cases/:id', async (req, res) => {
   try {
     await client.query('BEGIN');
 
+    // Handle empty string dates to prevent Postgres format errors
+    const safeDate = date === '' ? null : (date || null);
+    const closeDate = status === 'Closed' ? new Date().toISOString().split('T')[0] : null;
+
     // Update the case record
-    await client.query(
+    // close_date logic: if Closed, keep existing close_date or set to today; otherwise set to NULL
+    const updateResult = await client.query(
       `UPDATE "Case"
-       SET case_name = $1, client_id = $2, status = $3, start_date = $4, amount = $5,
-           close_date = CASE WHEN $3 = 'Closed' THEN COALESCE(close_date, CURRENT_DATE) ELSE NULL END
-       WHERE case_id = $6`,
-      [caseName, clientId, status, date || null, amount, id]
+       SET case_name = $1,
+           client_id = $2,
+           status = $3::TEXT,
+           priority = $4,
+           start_date = $5,
+           amount = $6,
+           close_date = CASE
+                          WHEN $7::TEXT = 'Closed' THEN COALESCE(close_date, CURRENT_DATE)
+                          ELSE NULL
+                        END
+       WHERE case_id = $8
+       RETURNING case_id`,
+      [caseName, clientId, status, priority || 'Medium', safeDate, amount, status, id]
     );
+
+    // Return 404 if the case was not found
+    if (updateResult.rowCount === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Case not found. Please check the ID.' });
+    }
 
     // Replace lawyer assignments
     await client.query(`DELETE FROM "Case Assignment" WHERE case_id = $1`, [id]);
-    if (lawyerIds && lawyerIds.length > 0) {
+    if (lawyerIds && Array.isArray(lawyerIds) && lawyerIds.length > 0) {
       for (const lawyerId of lawyerIds) {
         await client.query(
           `INSERT INTO "Case Assignment" (case_id, lawyer_id) VALUES ($1, $2)`,
@@ -162,11 +192,12 @@ app.put('/api/cases/:id', async (req, res) => {
     }
 
     await client.query('COMMIT');
-    res.json({ success: true });
+    res.json({ success: true, updatedId: id });
   } catch (err) {
     await client.query('ROLLBACK');
-    console.error('Failed to update case:', err.message);
-    res.status(500).json({ error: 'Failed to update case' });
+    // Log the detailed error for debugging
+    console.error(`Failed to update case ${id}:`, err.message);
+    res.status(500).json({ error: 'Failed to update case', details: err.message });
   } finally {
     client.release();
   }
@@ -194,23 +225,28 @@ app.get('/api/cases/monthly-stats', async (req, res) => {
   try {
     const result = await pool.query(`
       SELECT
-        TO_CHAR(month, 'Mon') AS "month",
+        TO_CHAR(ms, 'YYYY-Mon') AS "month",
         COALESCE(new_count, 0)    AS "newCases",
         COALESCE(closed_count, 0) AS "closedCases"
       FROM generate_series(
-        DATE_TRUNC('month', (SELECT MIN(start_date) FROM "Case")),
-        DATE_TRUNC('month', (SELECT MAX(start_date) FROM "Case")),
+        DATE_TRUNC('month', CURRENT_DATE) - INTERVAL '5 months',
+        DATE_TRUNC('month', CURRENT_DATE),
         '1 month'
-      ) AS month
+      ) AS ms
       LEFT JOIN (
         SELECT DATE_TRUNC('month', start_date) AS m, COUNT(*) AS new_count
-        FROM "Case" GROUP BY m
-      ) n ON month = n.m
+        FROM "Case"
+        WHERE start_date >= DATE_TRUNC('month', CURRENT_DATE) - INTERVAL '5 months'
+        GROUP BY m
+      ) n ON ms = n.m
       LEFT JOIN (
         SELECT DATE_TRUNC('month', close_date) AS m, COUNT(*) AS closed_count
-        FROM "Case" WHERE close_date IS NOT NULL GROUP BY m
-      ) cl ON month = cl.m
-      ORDER BY month
+        FROM "Case"
+        WHERE close_date IS NOT NULL
+          AND close_date >= DATE_TRUNC('month', CURRENT_DATE) - INTERVAL '5 months'
+        GROUP BY m
+      ) cl ON ms = cl.m
+      ORDER BY ms
     `);
     res.json(result.rows);
   } catch (err) {

@@ -3,7 +3,7 @@ import {
   Table, Button, Space, Tag, Card, Modal, Form,
   Input, Select, InputNumber, DatePicker, message, Popconfirm
 } from 'antd';
-import { PlusOutlined, EditOutlined, DeleteOutlined } from '@ant-design/icons';
+import { PlusOutlined, EditOutlined, DeleteOutlined, ExclamationCircleFilled } from '@ant-design/icons';
 import dayjs from 'dayjs';
 import api from '../api';
 
@@ -49,6 +49,7 @@ export default function CaseList() {
       date: record.date ? dayjs(record.date) : null,
       amount: Number(record.amount),
       status: record.status,
+      priority: record.priority || 'Medium',
     });
     setIsModalVisible(true);
   };
@@ -68,6 +69,7 @@ export default function CaseList() {
         date: values.date ? values.date.format('YYYY-MM-DD') : null,
         amount: values.amount,
         status: values.status,
+        priority: values.priority || 'Medium',
       };
 
       setSaving(true);
@@ -101,25 +103,39 @@ export default function CaseList() {
     }
   };
 
+  const priorityConfig = {
+    High:   { color: '#f5222d', icon: <ExclamationCircleFilled style={{ color: '#f5222d', marginRight: 6 }} /> },
+    Medium: { color: '#faad14', icon: <ExclamationCircleFilled style={{ color: '#faad14', marginRight: 6 }} /> },
+    Low:    { color: '#52c41a', icon: null },
+  };
+
   const columns = [
     {
       title: 'Case Name',
       dataIndex: 'caseName',
       key: 'caseName',
-      width: '18%',
+      width: '20%',
       sorter: (a, b) => a.caseName.localeCompare(b.caseName),
-      render: (text) => {
+      render: (text, record) => {
+        const cfg = priorityConfig[record.priority] || priorityConfig.Medium;
         const match = text.match(/^(.+?)\s*(#.+)$/);
         if (match) {
           return (
             <div>
-              <b>{match[1]}</b>
-              <br />
-              <span style={{ color: '#999', fontSize: 12 }}>{match[2]}</span>
+              <div style={{ display: 'flex', alignItems: 'center' }}>
+                {cfg.icon}
+                <b style={{ color: cfg.color }}>{match[1]}</b>
+              </div>
+              <span style={{ color: '#999', fontSize: 12, marginLeft: cfg.icon ? 20 : 0 }}>{match[2]}</span>
             </div>
           );
         }
-        return <b>{text}</b>;
+        return (
+          <div style={{ display: 'flex', alignItems: 'center' }}>
+            {cfg.icon}
+            <b style={{ color: cfg.color }}>{text}</b>
+          </div>
+        );
       },
     },
     {
@@ -158,6 +174,27 @@ export default function CaseList() {
       align: 'right',
       sorter: (a, b) => Number(a.amount) - Number(b.amount),
       render: (amount) => <b>A${Number(amount).toLocaleString()}</b>,
+    },
+    {
+      title: 'Priority',
+      key: 'priority',
+      dataIndex: 'priority',
+      width: '8%',
+      align: 'center',
+      filters: [
+        { text: 'High', value: 'High' },
+        { text: 'Medium', value: 'Medium' },
+        { text: 'Low', value: 'Low' },
+      ],
+      onFilter: (value, record) => record.priority === value,
+      sorter: (a, b) => {
+        const order = { High: 0, Medium: 1, Low: 2 };
+        return (order[a.priority] ?? 1) - (order[b.priority] ?? 1);
+      },
+      render: (priority) => {
+        const colorMap = { High: 'red', Medium: 'orange', Low: 'green' };
+        return <Tag color={colorMap[priority] || 'default'}>{priority || 'Medium'}</Tag>;
+      },
     },
     {
       title: 'Status',
@@ -250,7 +287,7 @@ export default function CaseList() {
       >
         <Form form={form} layout="vertical">
           <Form.Item name="caseName" label="Case Name" rules={[{ required: true, message: 'Please enter a case name' }]}>
-            <Input placeholder="e.g. Contract Dispute #2024-001" />
+            <Input placeholder="e.g. Contract Dispute (number auto-generated)" />
           </Form.Item>
 
           <Form.Item name="clientId" label="Client" rules={[{ required: true, message: 'Please select a client' }]}>
@@ -282,13 +319,22 @@ export default function CaseList() {
             </Form.Item>
           </Space>
 
-          <Form.Item name="status" label="Status" rules={[{ required: true, message: 'Please select a status' }]}>
-            <Select placeholder="Select status">
-              <Select.Option value="Created">Created</Select.Option>
-              <Select.Option value="Pending">Pending</Select.Option>
-              <Select.Option value="Closed">Closed</Select.Option>
-            </Select>
-          </Form.Item>
+          <Space style={{ display: 'flex' }} align="baseline">
+            <Form.Item name="status" label="Status" rules={[{ required: true, message: 'Please select a status' }]}>
+              <Select placeholder="Select status" style={{ width: 180 }}>
+                <Select.Option value="Created">Created</Select.Option>
+                <Select.Option value="Pending">Pending</Select.Option>
+                <Select.Option value="Closed">Closed</Select.Option>
+              </Select>
+            </Form.Item>
+            <Form.Item name="priority" label="Priority" initialValue="Medium" rules={[{ required: true, message: 'Please select priority' }]}>
+              <Select style={{ width: 180 }}>
+                <Select.Option value="High"><span style={{ color: '#f5222d' }}>High</span></Select.Option>
+                <Select.Option value="Medium"><span style={{ color: '#faad14' }}>Medium</span></Select.Option>
+                <Select.Option value="Low"><span style={{ color: '#52c41a' }}>Low</span></Select.Option>
+              </Select>
+            </Form.Item>
+          </Space>
         </Form>
       </Modal>
     </Card>
